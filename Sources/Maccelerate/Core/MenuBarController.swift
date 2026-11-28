@@ -122,7 +122,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     icon.widthAnchor.constraint(equalToConstant: 30).isActive = true
     icon.heightAnchor.constraint(equalToConstant: 30).isActive = true
     let info = cachedSpaceInfo.flatMap { $0.spaceCount > 0 ? $0 : nil }
-    let location = info.map { "Space \($0.currentIndex + 1) of \($0.spaceCount)" } ?? "Spaces unavailable"
+    var location = info.map { "Space \($0.currentIndex + 1) of \($0.spaceCount)" } ?? "Spaces unavailable"
+    if DiagnosticLog.isEnabled { location += " · Diagnostic build" }
     let names = SettingsDesign.stack([
       SettingsDesign.text(Constants.appName, weight: .semibold, color: SettingsStyle.label),
       SettingsDesign.text(location, size: 11, color: SettingsStyle.secondary),
@@ -159,15 +160,28 @@ final class MenuBarController: NSObject, NSWindowDelegate {
       UpdaterManager.shared.checkForUpdates(nil)
     }
     updates.isEnabled = UpdaterManager.shared.canCheckForUpdates
-    let rows = SettingsDesign.stack([
+    var rowViews: [NSView] = [
       MenuPanelRow("Settings…", shortcut: "⌘,") { [weak self] in self?.openSettings() },
       updates,
+    ]
+    if DiagnosticLog.isEnabled {
+      rowViews.append(MenuPanelRow("Run Direction Test…") { [weak self] in
+        self?.closePanel()
+        DirectionTest.shared.run()
+      })
+      rowViews.append(MenuPanelRow("Export Diagnostic Log…") { [weak self] in
+        self?.closePanel()
+        DiagnosticLog.shared.export()
+      })
+    }
+    rowViews += [
       MenuPanelRow("About \(Constants.appName)") { [weak self] in
         self?.closePanel()
         Self.openAbout()
       },
       MenuPanelRow("Quit \(Constants.appName)", shortcut: "⌘Q") { NSApp.terminate(nil) },
-    ], spacing: 0)
+    ]
+    let rows = SettingsDesign.stack(rowViews, spacing: 0)
     for view in rows.arrangedSubviews { view.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true }
 
     [topStack, line, rows].forEach { surface.addSubview($0) }

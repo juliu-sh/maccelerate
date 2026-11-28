@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Existing expectations use the historical macOS 27 sign (natural scrolling off).
+export ISS_NATURAL_SCROLLING="${ISS_NATURAL_SCROLLING:-0}"
 test_dir=$(mktemp -d "${TMPDIR:-/tmp}/maccelerate-compat-tests.XXXXXX")
 trap 'rm -rf "$test_dir"' EXIT
 for name in os_compatibility horizontal_payload_policy hotkey_overlay_payload statistics; do

@@ -13,7 +13,9 @@
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <time.h>
+#include <dispatch/dispatch.h>
 
 static const CGEventField kCGSEventTypeField = (CGEventField)55;
 static const CGEventField kCGEventGestureHIDType = (CGEventField)110;
@@ -123,6 +125,9 @@ static const CGEventFlags kNativeOverlayFlags =
 static double gestureSpeed = 1000.0;
 // Off under the System speed: overlay shortcuts then open with macOS's own animation.
 static bool overlayAccelerationEnabled = true;
+// Marks the macOS 27 overlay fling (posted with CGEventPost) so this session
+// tap lets it pass unchanged instead of treating it as a physical swipe.
+static const int64_t kISSOwnOverlayMarker = INT64_C(0x4d6163634f564c31);
 static bool statisticsEnabled = false;
 static bool statisticsReduceMotion = false;
 static bool statisticsDirty = false;
@@ -130,6 +135,30 @@ static bool statisticsDirty = false;
 static uint64_t statisticsGeneration = 0;
 static ISSStatisticsDirtyCallback statisticsDirtyCallback = NULL;
 static ISSStatisticsSnapshot statisticsSnapshot = {0};
+
+// Diagnostics. Off unless the app registers a callback; never logs key input.
+static ISSLogCallback logCallback = NULL;
+static ISSPhysicalSwipeObserver physicalSwipeObserver = NULL;
+
+void iss_set_log_callback(ISSLogCallback callback) { logCallback = callback; }
+void iss_set_physical_swipe_observer(ISSPhysicalSwipeObserver observer) {
+    physicalSwipeObserver = observer;
+}
+
+static void iss_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void iss_log(const char *format, ...) {
+    if (!logCallback) return;
+    char line[1536];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(line, sizeof(line), format, arguments);
+    va_end(arguments);
+    logCallback(line);
+}
+
+static const char *iss_direction_name(ISSDirection direction) {
+    return direction == ISSDirectionRight ? "right" : "left";
+}
 
 static int statistics_speed_index(void) {
     if (gestureSpeed >= 1000.0) return 3;
@@ -272,15 +301,6 @@ static useconds_t overlay_phase_delay(void) {
     return 30000;
 }
 
-static useconds_t overlay_progressive_phase_delay(void) {
-    // A physical accelerated trackpad gesture gives WindowServer several
-    // committed progress samples across compositor frames. A single jump from
-    // epsilon to 1.0 is accepted, but the overlay then finishes with the
-    // ordinary keyboard animation. Four samples reproduce the physical path
-    // without an event loop or a long-running synthetic gesture stream.
-    return 16000;
-}
-
 static bool post_overlay_phase(CGEventTapProxy proxy, CGEventRef provenance,
                                CGSGesturePhase phase, double progress,
                                double velocity) {
@@ -355,6 +375,78 @@ static double overlay_progress_for_mode(ISSOverlayMode mode) {
     return target_position - current_position;
 }
 
+// A fresh vertical dock swipe like the horizontal Instant switch builds (own
+// PID, no key fields or modifier flags), marked so this tap lets it pass.
+static CGEventRef build_fresh_vertical_event(CGSGesturePhase phase,
+                                             double progress, double velocity) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return NULL;
+    CGEventSetIntegerValueField(ev, kCGSEventTypeField, kCGSEventDockControl);
+    CGEventSetIntegerValueField(ev, kCGEventGestureHIDType, kIOHIDEventTypeDockSwipe);
+    CGEventSetIntegerValueField(ev, kCGEventGesturePhase, phase);
+    CGEventSetDoubleValueField(ev, kCGEventGestureSwipeProgress, progress);
+    CGEventSetIntegerValueField(ev, kCGEventGestureSwipeMotion, kCGGestureMotionVertical);
+    CGEventSetIntegerValueField(ev, kCGEventGesturePhaseAlias, phase);
+    CGEventSetDoubleValueField(ev, kCGEventGestureZoomDeltaY, 3.0);
+    CGEventSetDoubleValueField(ev, kCGEventSourceUnixProcessIDAlias,
+                               (double)mach_absolute_time());
+    CGEventSetDoubleValueField(ev, kCGEventGestureSwipePositionX, 0.1);
+    if (phase == kCGSGesturePhaseEnded) {
+        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, velocity);
+        CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityY, velocity);
+    }
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kISSOwnOverlayMarker);
+    CGEventRef augmented = iss_augment_dock_swipe_event(ev);
+    CFRelease(ev);
+    if (augmented) {
+        CGEventSetIntegerValueField(augmented, kCGEventSourceUserData, kISSOwnOverlayMarker);
+    }
+    return augmented;
+}
+
+static dispatch_queue_t overlay_fling_queue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.interversehq.Maccelerate.overlay-fling",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static int kOverlayFlingUp = 1;
+static int kOverlayFlingDown = -1;
+
+// macOS 27 animates Mission Control and App Exposé in WindowManager with its
+// own spring once a gesture ends; no posted sequence makes that instant.
+// Measured on 27.2.1, the shortest is a fling without travel or waits: Began,
+// Changed and Ended at epsilon, ending at velocity 100 (anything from about 20
+// gives the same curve). It reaches 99 % of the way in about 190 instead of
+// 290 ms. Sequences that move the overview first (the earlier four-step ramp,
+// like a physical swipe) overshoot and settle only after about 630 ms.
+static void post_macos27_overlay_fling(void *context) {
+    const double sign = *(const int *)context < 0 ? -1.0 : 1.0;
+    const double epsilon = sign * 0.000016;
+    const CGSGesturePhase phases[] = {
+        kCGSGesturePhaseBegan, kCGSGesturePhaseChanged, kCGSGesturePhaseEnded,
+    };
+    for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); i++) {
+        if (inputRequiresRestart || !iss_has_event_access()) {
+            iss_log("overlay fling stopped: no input access");
+            return;
+        }
+        CGEventRef event = build_fresh_vertical_event(
+            phases[i], epsilon,
+            phases[i] == kCGSGesturePhaseEnded ? sign * kMacOS27MaxGestureVelocity : 0.0);
+        if (!event) {
+            iss_log("overlay fling stopped: event creation failed phase=%u", (unsigned)phases[i]);
+            return;
+        }
+        CGEventPost(kCGSessionEventTap, event);
+        CFRelease(event);
+    }
+}
+
 static bool post_accelerated_overlay(CGEventTapProxy proxy,
                                      CGEventRef provenance,
                                      ISSOverlayMode mode) {
@@ -364,44 +456,90 @@ static bool post_accelerated_overlay(CGEventTapProxy proxy,
     }
 
     const double progress = overlay_progress_for_mode(mode);
+    iss_log("overlay-post mode=%s progress=%.2f modern=%d",
+            mode == ISSOverlayModeMissionControl ? "mission-control" : "app-expose",
+            progress, iss_requires_event_augmentation());
     if (progress == 0.0) return true;
     const double sign = progress < 0.0 ? -1.0 : 1.0;
     const double epsilon = sign * 0.000016;
     const useconds_t delay = overlay_phase_delay();
 
-    // FasterSwiper's macOS 27 commit sequence: begin at epsilon, move to the
-    // target, then end at epsilon with a signed terminal velocity.
+    if (iss_requires_event_augmentation()) {
+        if (inputRequiresRestart || !iss_has_event_access()) {
+            iss_suspend_for_permission_change();
+            return false;
+        }
+        dispatch_async_f(overlay_fling_queue(),
+                         sign > 0 ? &kOverlayFlingUp : &kOverlayFlingDown,
+                         post_macos27_overlay_fling);
+        return true;
+    }
+
+    // macOS 13–26: begin at epsilon, move to the target, then end at epsilon
+    // with a signed terminal velocity; the Dock then shows the overlay at once.
     if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseBegan,
                             epsilon, 0.0)) {
         return false;
     }
     usleep(delay);
-    if (iss_requires_event_augmentation()) {
-        const useconds_t progressive_delay =
-            overlay_progressive_phase_delay();
-        if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseChanged,
-                                progress * 0.25, 0.0)) return false;
-        usleep(progressive_delay);
-        if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseChanged,
-                                progress * 0.50, 0.0)) return false;
-        usleep(progressive_delay);
-        if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseChanged,
-                                progress * 0.75, 0.0)) return false;
-        usleep(progressive_delay);
-        if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseChanged,
-                                progress, 0.0)) return false;
-        usleep(progressive_delay);
-        return post_overlay_phase(
-            proxy, provenance, kCGSGesturePhaseEnded, progress,
-            sign * kMacOS27MaxGestureVelocity);
-    }
-
     if (!post_overlay_phase(proxy, provenance, kCGSGesturePhaseChanged,
                             progress, 0.0)) return false;
     usleep(delay);
     return post_overlay_phase(
         proxy, provenance, kCGSGesturePhaseEnded, epsilon,
         sign * gestureSpeed);
+}
+
+bool iss_is_expose_detected_in_window_list(CFArrayRef windowList);
+bool iss_is_mission_control_detected_in_window_list(CFArrayRef windowList);
+static bool expose_detected_for_current_os(CFArrayRef windowList);
+static bool mission_control_detected_for_current_os(CFArrayRef windowList);
+
+// Diagnostics: shows whether an accelerated overlay shortcut opened the
+// requested overview (the vertical sign may also depend on natural scrolling).
+static ISSOverlayMode overlayCheckMode = ISSOverlayModeMissionControl;
+static void overlay_check_fired(CFRunLoopTimerRef timer, void *info) {
+    (void)timer; (void)info;
+    CFArrayRef windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!windows) { iss_log("overlay-check window list unavailable"); return; }
+    const bool missionControl = mission_control_detected_for_current_os(windows);
+    const bool appExpose = expose_detected_for_current_os(windows);
+    // Dock (D) and WindowManager (W) windows as layer:widthxheight.
+    char dock[640] = "";
+    size_t used = 0;
+    int dockCount = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(windows); i++) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+        CFStringRef owner = (CFStringRef)CFDictionaryGetValue(info, kCGWindowOwnerName);
+        const bool dockOwner = owner && CFEqual(owner, CFSTR("Dock"));
+        if (!dockOwner && !(owner && CFEqual(owner, CFSTR("WindowManager")))) continue;
+        int layer = 0;
+        CFNumberRef layerNumber = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowLayer);
+        if (layerNumber) CFNumberGetValue(layerNumber, kCFNumberIntType, &layer);
+        CGRect bounds = CGRectZero;
+        CFDictionaryRef boundsInfo = (CFDictionaryRef)CFDictionaryGetValue(info, kCGWindowBounds);
+        if (boundsInfo) CGRectMakeWithDictionaryRepresentation(boundsInfo, &bounds);
+        dockCount++;
+        if (used + 32 < sizeof(dock)) {
+            used += (size_t)snprintf(dock + used, sizeof(dock) - used, "%s%s%d:%.0fx%.0f",
+                                     used ? " " : "", dockOwner ? "D" : "W", layer, bounds.size.width,
+                                     bounds.size.height);
+        }
+    }
+    CFRelease(windows);
+    iss_log("overlay-check requested=%s detected_mission_control=%d detected_app_expose=%d natural=%d dock_windows=%d [%s]",
+            overlayCheckMode == ISSOverlayModeMissionControl ? "mission-control" : "app-expose",
+            missionControl, appExpose, iss_natural_scrolling(), dockCount, dock);
+}
+static void overlay_schedule_check(ISSOverlayMode mode) {
+    if (!logCallback) return;
+    overlayCheckMode = mode;
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(
+        NULL, CFAbsoluteTimeGetCurrent() + 0.7, 0, 0, 0, overlay_check_fired, NULL);
+    if (!timer) return;
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+    CFRelease(timer);
 }
 
 static CGEventRef translate_physical_overlay_hotkey(CGEventTapProxy proxy,
@@ -423,11 +561,13 @@ static CGEventRef translate_physical_overlay_hotkey(CGEventTapProxy proxy,
         }
 
         activeOverlayHotkey = -1;
+        const char *source = "none";
         for (int mode = ISSOverlayModeMissionControl;
              mode <= ISSOverlayModeAppExpose; mode++) {
-            if (overlay_hotkey_matches(overlayHotkeys[mode], keyCode, modifiers) ||
-                overlay_hotkey_matches(systemOverlayHotkeys[mode], keyCode,
-                                       modifiers)) {
+            const bool app = overlay_hotkey_matches(overlayHotkeys[mode], keyCode, modifiers);
+            const bool system = overlay_hotkey_matches(systemOverlayHotkeys[mode], keyCode, modifiers);
+            if (app || system) {
+                source = system ? "macos" : "app";
                 activeOverlayHotkey = mode;
                 activeOverlayKeyCode = keyCode;
                 break;
@@ -437,6 +577,10 @@ static CGEventRef translate_physical_overlay_hotkey(CGEventTapProxy proxy,
 
         const ISSOverlayMode mode = (ISSOverlayMode)activeOverlayHotkey;
         if (post_accelerated_overlay(proxy, event, mode)) {
+            iss_log("overlay-shortcut mode=%s accelerated=1 source=%s keycode=%u flags=0x%llx",
+                    mode == ISSOverlayModeMissionControl ? "mission-control" : "app-expose",
+                    source, (unsigned)keyCode, (unsigned long long)modifiers);
+            overlay_schedule_check(mode);
             activeOverlayHotkeyWasAccelerated = true;
             statistics_record(mode == ISSOverlayModeMissionControl
                                   ? ISSStatisticMissionControl : ISSStatisticAppExpose);
@@ -488,6 +632,9 @@ static CGEventRef intercept_system_shortcut(CGEventType type, CGEventRef event) 
         if (!binding.enabled || binding.keyCode != keyCode
             || binding.modifiers != modifiers) continue;
         activeSystemShortcutKey = (int)keyCode;
+        iss_log("system-shortcut %s",
+                shortcut == ISSSystemShortcutLeft ? "move-left"
+                : shortcut == ISSSystemShortcutRight ? "move-right" : "desktop-n");
         systemShortcutCallback((ISSSystemShortcut)shortcut);
         return NULL;
     }
@@ -544,6 +691,12 @@ static CGEventRef accelerate_physical_vertical_gesture(
     if (iss_requires_event_augmentation()) {
         CGEventRef accelerated = iss_accelerate_vertical_dock_swipe_event(
             event, multiplier, kMacOS27MaxGestureVelocity);
+        if (phase == kCGSGesturePhaseEnded && logCallback) {
+            char replaced[768] = "";
+            if (accelerated) iss_describe_dock_event(accelerated, replaced, sizeof(replaced));
+            iss_log("physical vertical acceleration multiplier=%.0f terminal_velocity=%.0f replaced=%d %s",
+                    multiplier, kMacOS27MaxGestureVelocity, accelerated != NULL, replaced);
+        }
         if (!accelerated) {
             if (phase == kCGSGesturePhaseEnded) verticalGestureAccelerated = false;
             return event;
@@ -637,6 +790,55 @@ static CGEventRef close_physical_gesture(CGEventTapProxy proxy, CGEventRef event
     return NULL;
 }
 
+// Diagnostics for physical dock swipes: Began, the first moving Changed event,
+// and the terminal, each with public fields and the field-4205 payload.
+static struct {
+    unsigned changed;
+    bool loggedMove;
+    double lastProgress;
+} physicalSwipeLog;
+
+static void diagnose_physical_dock_swipe(CGEventRef event) {
+    if (!logCallback && !physicalSwipeObserver) return;
+    if (CGEventGetIntegerValueField(event, kCGSEventTypeField) != kCGSEventDockControl) return;
+    if ((uint32_t)CGEventGetIntegerValueField(event, kCGEventGestureHIDType)
+        != kIOHIDEventTypeDockSwipe) return;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0) return;
+    if (iss_is_neutral_gesture_terminal(event)) return;
+    const unsigned motion = (unsigned)CGEventGetIntegerValueField(event, kCGEventGestureSwipeMotion);
+    if (motion != kCGGestureMotionHorizontal && motion != kCGGestureMotionVertical) return;
+    const unsigned phase = (unsigned)CGEventGetIntegerValueField(event, kCGEventGesturePhase);
+    const double progress = CGEventGetDoubleValueField(event, kCGEventGestureSwipeProgress);
+    const double velocity = CGEventGetDoubleValueField(
+        event, motion == kCGGestureMotionHorizontal ? kCGEventGestureSwipeVelocityX
+                                                    : kCGEventGestureSwipeVelocityY);
+    if (physicalSwipeObserver) physicalSwipeObserver(motion, phase, progress, velocity);
+    if (!logCallback) return;
+
+    const char *axis = motion == kCGGestureMotionHorizontal ? "horizontal" : "vertical";
+    char description[768];
+    if (phase == kCGSGesturePhaseBegan) {
+        memset(&physicalSwipeLog, 0, sizeof(physicalSwipeLog));
+        iss_describe_dock_event(event, description, sizeof(description));
+        iss_log("physical %s began override=%d natural=%d factor=%.0f %s", axis,
+                swipeOverrideEnabled, iss_natural_scrolling(),
+                iss_horizontal_direction_factor(), description);
+    } else if (phase == kCGSGesturePhaseChanged) {
+        physicalSwipeLog.changed++;
+        physicalSwipeLog.lastProgress = progress;
+        if (!physicalSwipeLog.loggedMove && progress != 0.0) {
+            physicalSwipeLog.loggedMove = true;
+            iss_describe_dock_event(event, description, sizeof(description));
+            iss_log("physical %s first-move %s", axis, description);
+        }
+    } else if (phase == kCGSGesturePhaseEnded || phase == kCGSGesturePhaseCancelled) {
+        iss_describe_dock_event(event, description, sizeof(description));
+        iss_log("physical %s %s changed=%u last_progress=%.4f %s", axis,
+                phase == kCGSGesturePhaseEnded ? "ended" : "cancelled",
+                physicalSwipeLog.changed, physicalSwipeLog.lastProgress, description);
+    }
+}
+
 static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                                    CGEventRef event, void *refcon) {
     (void)refcon;
@@ -644,11 +846,13 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
     // A system/user disable is not a timeout. Never fight permission revocation
     // by re-enabling its filter or completing pending synthetic gestures.
     if (type == kCGEventTapDisabledByUserInput) {
+        iss_log("tap disabled-by-user-input");
         iss_suspend_for_permission_change();
         return event;
     }
     if (inputRequiresRestart) return event;
     if (type == kCGEventTapDisabledByTimeout) {
+        iss_log("tap disabled-by-timeout count=%u", tapTimeoutCount + 1);
         if (!iss_has_event_access()) {
             iss_suspend_for_permission_change();
             return event;
@@ -677,6 +881,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         activeSystemShortcutKey = -1;
         shiftClickActive = false;
         if (globalTap) CGEventTapEnable(globalTap, true);
+        return event;
+    }
+
+    // Maccelerate's own macOS 27 overlay fling passes unchanged.
+    if ((type == (CGEventType)kCGSEventDockControl || type == (CGEventType)kCGSEventGesture)
+        && CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kISSOwnOverlayMarker) {
         return event;
     }
 
@@ -721,6 +931,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         return translate_physical_overlay_hotkey(proxy, type, event);
     }
 
+    if (type == (CGEventType)kCGSEventDockControl) diagnose_physical_dock_swipe(event);
     if (!swipeOverrideEnabled) return event;
     if (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp || type == kCGEventOtherMouseDragged) {
         if (!vertical_click_should_suppress(type, event)) return event;
@@ -829,8 +1040,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 double progress =
                     CGEventGetDoubleValueField(event, kCGEventGestureSwipeProgress);
                 if (progress != 0.0) {
-                    ISSDirection dir =
-                        progress > 0 ? ISSDirectionRight : ISSDirectionLeft;
+                    // Physical progress keeps one sign whatever natural scrolling
+                    // is (measured on 27.2.1 with it on: positive = right, as
+                    // before). Only posted swipes flip, see the async coordinator.
+                    ISSDirection dir = progress > 0 ? ISSDirectionRight : ISSDirectionLeft;
+                    iss_log("trackpad request dir=%s from progress=%.4f",
+                            iss_direction_name(dir), progress);
                     swipeFired = true;
                     swipe_override_switch(dir);
                 }
@@ -844,8 +1059,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
                 double velocity =
                     CGEventGetDoubleValueField(event, kCGEventGestureSwipeVelocityX);
                 if (velocity != 0.0) {
-                    ISSDirection dir =
-                        velocity > 0 ? ISSDirectionRight : ISSDirectionLeft;
+                    ISSDirection dir = velocity > 0 ? ISSDirectionRight : ISSDirectionLeft;
+                    iss_log("trackpad request dir=%s from end-velocity=%.2f",
+                            iss_direction_name(dir), velocity);
                     swipeFired = true;
                     swipe_override_switch(dir);
                 }
@@ -1178,6 +1394,11 @@ static bool iss_post_dock_swipe_at(CGSGesturePhase phase, ISSDirection direction
     // Velocity of gesture based on speed setting
     const double vel = isRight ? velocity : -velocity;
     const double modernVel = isRight ? velocity : -velocity;
+    iss_log("post phase=%u posted_dir=%s progress=%.6f velocity=%.1f modern=%d",
+            (unsigned)phase, iss_direction_name(direction), progress,
+            iss_requires_event_augmentation()
+                ? (phase == kCGSGesturePhaseEnded ? modernVel : 0.0) : vel,
+            iss_requires_event_augmentation());
 
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) {
@@ -1230,20 +1451,24 @@ static bool iss_perform_switch_gesture(ISSDirection direction, double velocity) 
     const bool requiresAugmentation = iss_requires_event_augmentation();
     const useconds_t phaseDelay = requiresAugmentation ? 10000 : 0;
     const double effectiveVelocity = iss_horizontal_switch_velocity(velocity);
+    // macOS 27+: the Dock reads the posted sign through natural scrolling.
+    const ISSDirection posted = iss_horizontal_direction_factor() < 0
+        ? (direction == ISSDirectionRight ? ISSDirectionLeft : ISSDirectionRight)
+        : direction;
 
-    if (!iss_post_dock_swipe(kCGSGesturePhaseBegan, direction,
+    if (!iss_post_dock_swipe(kCGSGesturePhaseBegan, posted,
                              effectiveVelocity)) {
         return false;
     }
     if (phaseDelay) usleep(phaseDelay);
 
-    if (!iss_post_dock_swipe(kCGSGesturePhaseChanged, direction,
+    if (!iss_post_dock_swipe(kCGSGesturePhaseChanged, posted,
                              effectiveVelocity)) {
         return false;
     }
     if (phaseDelay) usleep(phaseDelay);
 
-    return iss_post_dock_swipe(kCGSGesturePhaseEnded, direction,
+    return iss_post_dock_swipe(kCGSGesturePhaseEnded, posted,
                                effectiveVelocity);
 }
 
@@ -1297,6 +1522,54 @@ bool iss_is_mission_control_detected_in_window_list(CFArrayRef windowList) {
     return layer18Count > 0 && layer20Count > layer18Count;
 }
 
+// macOS 27 moved the overviews to the WindowManager process: a display-sized
+// layer-19 shield in both, plus the layer-14 Spaces bar in Mission Control
+// (measured on 27.2.1 with one display; owner names need no screen recording,
+// window names would). The Dock keeps one display-sized layer-20 window.
+static void scan_window_manager_overview(CFArrayRef windowList, int *outShields,
+                                         int *outSpacesBars) {
+    *outShields = 0;
+    *outSpacesBars = 0;
+    CFIndex count = CFArrayGetCount(windowList);
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(windowList, i);
+        CFStringRef owner = (CFStringRef)CFDictionaryGetValue(info, CFSTR("kCGWindowOwnerName"));
+        if (!owner || !CFEqual(owner, CFSTR("WindowManager"))) continue;
+        int layer = 0;
+        CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(info, CFSTR("kCGWindowLayer"));
+        if (layerNum) CFNumberGetValue(layerNum, kCFNumberIntType, &layer);
+        CGRect bounds = CGRectZero;
+        CFDictionaryRef boundsInfo = (CFDictionaryRef)CFDictionaryGetValue(info, CFSTR("kCGWindowBounds"));
+        if (boundsInfo) CGRectMakeWithDictionaryRepresentation(boundsInfo, &bounds);
+        if (layer == 19 && bounds.size.width >= 640 && bounds.size.height >= 400) (*outShields)++;
+        if (layer == 14 && bounds.size.width >= 320 && bounds.size.height > 0) (*outSpacesBars)++;
+    }
+}
+
+bool iss_is_expose_detected_in_window_list_macos27(CFArrayRef windowList) {
+    int shields = 0, bars = 0;
+    scan_window_manager_overview(windowList, &shields, &bars);
+    return shields > 0 && bars == 0;
+}
+
+bool iss_is_mission_control_detected_in_window_list_macos27(CFArrayRef windowList) {
+    int shields = 0, bars = 0;
+    scan_window_manager_overview(windowList, &shields, &bars);
+    return shields > 0 && bars > 0;
+}
+
+static bool expose_detected_for_current_os(CFArrayRef windowList) {
+    return iss_requires_event_augmentation()
+        ? iss_is_expose_detected_in_window_list_macos27(windowList)
+        : iss_is_expose_detected_in_window_list(windowList);
+}
+
+static bool mission_control_detected_for_current_os(CFArrayRef windowList) {
+    return iss_requires_event_augmentation()
+        ? iss_is_mission_control_detected_in_window_list_macos27(windowList)
+        : iss_is_mission_control_detected_in_window_list(windowList);
+}
+
 /// Returns true when App Exposé is active (1-2 layer-20 windows)
 /// This heuristic is empirical and may not work in all cases.
 bool iss_is_expose_active(void) {
@@ -1304,7 +1577,7 @@ bool iss_is_expose_active(void) {
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!windowList) return false;
-    bool result = iss_is_expose_detected_in_window_list(windowList);
+    bool result = expose_detected_for_current_os(windowList);
     CFRelease(windowList);
     return result;
 }
@@ -1316,7 +1589,7 @@ bool iss_is_mission_control_active(void) {
     CFArrayRef windowList = CGWindowListCopyWindowInfo(
         kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
     if (!windowList) return false;
-    bool result = iss_is_mission_control_detected_in_window_list(windowList);
+    bool result = mission_control_detected_for_current_os(windowList);
     CFRelease(windowList);
     return result;
 }
@@ -1336,6 +1609,9 @@ bool iss_is_active(void) {
         && CGEventTapIsEnabled(globalTap);
 }
 void iss_suspend_for_permission_change(void) {
+    if (!inputRequiresRestart)
+        iss_log("input suspended: accessibility=%d post_access=%d",
+                AXIsProcessTrusted(), CGPreflightPostEventAccess());
     inputRequiresRestart = true;
     iss_destroy();
 }
@@ -1389,6 +1665,9 @@ bool iss_init(void) {
         iss_suspend_for_permission_change();
         return false;
     }
+    iss_log("event tap active modern=%d natural=%d factor=%.0f",
+            iss_requires_event_augmentation(), iss_natural_scrolling(),
+            iss_horizontal_direction_factor());
     return true;
 }
 
@@ -1824,4 +2103,62 @@ void iss_reset_predictions(void) {
 
 void iss_set_switch_callback(ISSSwitchCallback callback) {
     switchCallback = callback;
+}
+
+void iss_copy_spaces_description(char *buffer, size_t length) {
+    if (!buffer || !length) return;
+    buffer[0] = '\0';
+    if (!cgs_symbols_available()) { snprintf(buffer, length, "CGS unavailable"); return; }
+    const CGSConnectionID connection = CGSMainConnectionID();
+    CFArrayRef displays = connection ? CGSCopyManagedDisplaySpaces(connection, NULL) : NULL;
+    if (!displays) { snprintf(buffer, length, "no managed displays"); return; }
+    size_t used = 0;
+    int written = snprintf(buffer, length, "active=%llu",
+                           (unsigned long long)CGSGetActiveSpace(connection));
+    if (written > 0) used = (size_t)written;
+    for (CFIndex d = 0; d < CFArrayGetCount(displays) && used < length; d++) {
+        CFTypeRef value = CFArrayGetValueAtIndex(displays, d);
+        if (!value || CFGetTypeID(value) != CFDictionaryGetTypeID()) continue;
+        CFDictionaryRef display = (CFDictionaryRef)value;
+        char name[128] = "?";
+        CFTypeRef identifier = CFDictionaryGetValue(display, CFSTR("Display Identifier"));
+        if (identifier && CFGetTypeID(identifier) == CFStringGetTypeID())
+            CFStringGetCString((CFStringRef)identifier, name, sizeof(name), kCFStringEncodingUTF8);
+        name[8] = '\0';
+        uint64_t current = 0;
+        CFTypeRef currentSpace = CFDictionaryGetValue(display, CFSTR("Current Space"));
+        if (currentSpace && CFGetTypeID(currentSpace) == CFDictionaryGetTypeID()) {
+            CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)currentSpace, CFSTR("id64"));
+            if (id && CFGetTypeID(id) == CFNumberGetTypeID())
+                CFNumberGetValue((CFNumberRef)id, kCFNumberSInt64Type, &current);
+        }
+        written = snprintf(buffer + used, length - used, " | display %s current=%llu spaces=[",
+                           name, (unsigned long long)current);
+        if (written < 0) break;
+        used += (size_t)written;
+        CFTypeRef spaces = CFDictionaryGetValue(display, CFSTR("Spaces"));
+        if (spaces && CFGetTypeID(spaces) == CFArrayGetTypeID()) {
+            for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)spaces) && used < length; i++) {
+                CFTypeRef space = CFArrayGetValueAtIndex((CFArrayRef)spaces, i);
+                if (!space || CFGetTypeID(space) != CFDictionaryGetTypeID()) continue;
+                uint64_t id64 = 0; int spaceType = -1;
+                CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)space, CFSTR("id64"));
+                CFTypeRef kind = CFDictionaryGetValue((CFDictionaryRef)space, CFSTR("type"));
+                if (id && CFGetTypeID(id) == CFNumberGetTypeID())
+                    CFNumberGetValue((CFNumberRef)id, kCFNumberSInt64Type, &id64);
+                if (kind && CFGetTypeID(kind) == CFNumberGetTypeID())
+                    CFNumberGetValue((CFNumberRef)kind, kCFNumberIntType, &spaceType);
+                written = snprintf(buffer + used, length - used, "%s%llu:%d%s",
+                                   i ? " " : "", (unsigned long long)id64, spaceType,
+                                   id64 == current ? "*" : "");
+                if (written < 0) break;
+                used += (size_t)written;
+            }
+        }
+        if (used < length) {
+            written = snprintf(buffer + used, length - used, "]");
+            if (written > 0) used += (size_t)written;
+        }
+    }
+    CFRelease(displays);
 }

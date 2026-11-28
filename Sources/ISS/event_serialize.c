@@ -8,6 +8,7 @@
 #include <mach/mach_time.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -146,6 +147,120 @@ double iss_horizontal_switch_velocity(double requested_velocity) {
     // Bound before multiplication, within the signed 16.16 range.
     if (!isfinite(requested_velocity) || requested_velocity < 0.0) return 0.0;
     return requested_velocity >= 999.9 ? 9999.0 : requested_velocity * 10.0;
+}
+
+static int natural_scrolling_override = -1;
+static int direction_mode = 0;
+
+void iss_set_natural_scrolling(int state) {
+    natural_scrolling_override = state < 0 ? -1 : (state ? 1 : 0);
+}
+
+int iss_natural_scrolling(void) {
+    if (natural_scrolling_override >= 0) return natural_scrolling_override;
+    const char *fixture = getenv("ISS_NATURAL_SCROLLING");
+    if (fixture) return strcmp(fixture, "0") ? 1 : 0;
+    // A missing key means the macOS default: natural scrolling on.
+    Boolean valid = false;
+    const Boolean natural = CFPreferencesGetAppBooleanValue(
+        CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication, &valid);
+    return (!valid || natural) ? 1 : 0;
+}
+
+void iss_set_direction_mode(int mode) {
+    direction_mode = (mode == 1 || mode == 2) ? mode : 0;
+}
+
+int iss_direction_mode(void) { return direction_mode; }
+
+double iss_horizontal_direction_factor(void) {
+    if (!iss_uses_modern_horizontal_switching()) return 1.0;
+    if (direction_mode == 1) return 1.0;
+    if (direction_mode == 2) return -1.0;
+    return iss_natural_scrolling() ? -1.0 : 1.0;
+}
+
+static double iss_fixed1616_to_double(int32_t value) { return (double)value / 65536.0; }
+
+void iss_describe_dock_event(CGEventRef event, char *buffer, size_t length) {
+    if (!buffer || !length) return;
+    buffer[0] = '\0';
+    if (!event) return;
+    int written = snprintf(buffer, length,
+        "cgs=%lld hid=%lld phase=%lld alias=%lld motion=%lld mask=%lld progress=%.6f "
+        "pos=(%.4f,%.4f) vel=(%.2f,%.2f) pid=%lld",
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)55),
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)110),
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)132),
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)134),
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)123),
+        (long long)CGEventGetIntegerValueField(event, (CGEventField)115),
+        CGEventGetDoubleValueField(event, (CGEventField)124),
+        CGEventGetDoubleValueField(event, (CGEventField)125),
+        CGEventGetDoubleValueField(event, (CGEventField)126),
+        CGEventGetDoubleValueField(event, (CGEventField)129),
+        CGEventGetDoubleValueField(event, (CGEventField)130),
+        (long long)CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID));
+    if (written < 0 || (size_t)written >= length) return;
+
+    CFDataRef data = CGEventCreateData(kCFAllocatorDefault, event);
+    if (!data) return;
+    uint8_t *payload = NULL;
+    size_t payload_length = 0;
+    const bool found = iss_find_serialized_field(
+        (uint8_t *)CFDataGetBytePtr(data), (size_t)CFDataGetLength(data),
+        kCGEventRawIOHIDPayloadField, &payload, &payload_length);
+    size_t used = (size_t)written;
+    if (!found) {
+        snprintf(buffer + used, length - used, " payload=none");
+        CFRelease(data);
+        return;
+    }
+    IOHIDSystemQueueElementHeader header;
+    if (payload_length < sizeof(header)) {
+        snprintf(buffer + used, length - used, " payload=short(%zu)", payload_length);
+        CFRelease(data);
+        return;
+    }
+    memcpy(&header, payload, sizeof(header));
+    written = snprintf(buffer + used, length - used, " payload{events=%u",
+                       header.event_count);
+    if (written < 0) { CFRelease(data); return; }
+    used += (size_t)written;
+    size_t offset = sizeof(header) + (header.attribute_length <= payload_length - sizeof(header)
+                                      ? header.attribute_length : 0);
+    for (uint32_t i = 0; i < header.event_count && used < length; i++) {
+        if (payload_length - offset < sizeof(IOHIDEventBase)) break;
+        IOHIDEventBase base;
+        memcpy(&base, payload + offset, sizeof(base));
+        if (base.size < sizeof(base) || base.size > payload_length - offset) break;
+        if (base.type == kIOHIDEventTypeFluidTouchGesture &&
+            base.size >= sizeof(IOHIDFluidTouchGestureData)) {
+            IOHIDFluidTouchGestureData fluid;
+            memcpy(&fluid, payload + offset, sizeof(fluid));
+            written = snprintf(buffer + used, length - used,
+                " fluid(phase=%u motion=%u flavor=%u mask=%u progress=%.6f pos=(%.4f,%.4f))",
+                fluid.base.options >> 24, fluid.gesture_motion, fluid.gesture_flavor,
+                fluid.swipe_mask, iss_fixed1616_to_double(fluid.swipe_progress),
+                iss_fixed1616_to_double(fluid.position_x),
+                iss_fixed1616_to_double(fluid.position_y));
+        } else if (base.type == kIOHIDEventTypeVelocity &&
+                   base.size >= sizeof(IOHIDVelocityEventData)) {
+            IOHIDVelocityEventData velocity;
+            memcpy(&velocity, payload + offset, sizeof(velocity));
+            written = snprintf(buffer + used, length - used, " velocity(%.2f,%.2f)",
+                iss_fixed1616_to_double(velocity.velocity_x),
+                iss_fixed1616_to_double(velocity.velocity_y));
+        } else {
+            written = snprintf(buffer + used, length - used, " type%u(%u bytes)",
+                               base.type, base.size);
+        }
+        if (written < 0) break;
+        used += (size_t)written;
+        offset += base.size;
+    }
+    if (used < length) snprintf(buffer + used, length - used, "}");
+    CFRelease(data);
 }
 
 static uint8_t *iss_generate_iohid_payload(CGEventRef event, size_t *out_length) {

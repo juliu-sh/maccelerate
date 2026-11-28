@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Existing expectations use the historical macOS 27 sign (natural scrolling off).
+export ISS_NATURAL_SCROLLING="${ISS_NATURAL_SCROLLING:-0}"
 
 bash diagnostics/test-input-permissions.sh
 bash diagnostics/test-system-shortcuts.sh
@@ -13,6 +15,8 @@ bash diagnostics/test-release-horizontal.sh
 bash diagnostics/test-trackpad-payload.sh
 bash diagnostics/test-trackpad-terminal.sh
 bash diagnostics/test-trackpad-recovery.sh
+bash diagnostics/test-natural-scrolling.sh
+bash diagnostics/test-overlay-shortcut.sh
 
 # Keep Swift/Clang module caches in a writable location on restricted Macs.
 export CLANG_MODULE_CACHE_PATH="${TMPDIR:-/tmp}/maccelerate-module-cache"

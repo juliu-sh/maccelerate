@@ -24,7 +24,9 @@ typedef struct {
     bool active;
     ISSAsyncSnapshot snapshot;
     unsigned int target;
-    ISSDirection direction;
+    // direction is logical; postedDirection includes the macOS 27 natural
+    // scrolling sign and stays fixed for all three phases of this step.
+    ISSDirection direction, postedDirection;
     double velocity, deadline, retryAt, quietSince, settleInterval, retryInterval;
     unsigned int lastObserved;
     bool lastAnimating;
@@ -48,14 +50,18 @@ static double async_now(void) {
 // only. Disabled by default, without file writes or retained keyboard input.
 static void async_trace(const char *action, int observed) {
     const char *enabled = getenv("MACCELERATE_SWITCH_TRACE");
-    if (!enabled || strcmp(enabled, "1")) return;
-    fprintf(stderr, "[ISS_SWITCH] t=%.6f action=%s request=%llu source=%u target=%u observed=%d step=%u retries=%u readiness=%d animating=%d\n",
+    const bool toStderr = enabled && !strcmp(enabled, "1");
+    if (!toStderr && !logCallback) return;
+    char line[512];
+    snprintf(line, sizeof(line), "t=%.6f action=%s request=%llu source=%u target=%u observed=%d step=%u retries=%u readiness=%d animating=%d",
         async_now(), action, (unsigned long long)asyncRequest.id,
         (unsigned int)asyncRequest.source, asyncRequest.target + 1,
         observed < 0 ? -1 : observed + 1,
         asyncStep.active ? asyncStep.target + 1 : 0, asyncRequest.retries,
         asyncStep.active ? asyncStep.snapshot.animationKnown : asyncRequest.snapshot.animationKnown,
         asyncStep.active ? asyncStep.lastAnimating : asyncRequest.snapshot.animating);
+    if (toStderr) fprintf(stderr, "[ISS_SWITCH] %s\n", line);
+    if (logCallback) iss_log("switch %s", line);
 }
 static double async_phase_delay(void) {
     return iss_requires_event_augmentation() ? 0.01 : 0;
@@ -248,7 +254,7 @@ static void async_tick(void) {
     }
     if (asyncStep.active && asyncStep.nextPhase != kCGSGesturePhaseNone) {
         CGSGesturePhase phase = asyncStep.nextPhase;
-        if (!iss_post_dock_swipe_at(phase, asyncStep.direction, asyncStep.velocity, &asyncStep.snapshot.location)) {
+        if (!iss_post_dock_swipe_at(phase, asyncStep.postedDirection, asyncStep.velocity, &asyncStep.snapshot.location)) {
             async_clear_step();
             async_finish(ISSSwitchResultPostFailed);
             return;
@@ -370,7 +376,16 @@ static void async_tick(void) {
     asyncStep.lastObserved = observed;
     asyncStep.settleInterval = async_settle_interval();
     asyncStep.retryInterval = async_retry_interval();
-    if (!iss_post_dock_swipe_at(kCGSGesturePhaseBegan, asyncStep.direction, asyncStep.velocity, &asyncStep.snapshot.location)) {
+    const double directionFactor = iss_horizontal_direction_factor();
+    asyncStep.postedDirection = directionFactor < 0
+        ? (asyncStep.direction == ISSDirectionRight ? ISSDirectionLeft : ISSDirectionRight)
+        : asyncStep.direction;
+    iss_log("step from=%u to=%u dir=%s posted_dir=%s factor=%.0f natural=%d mode=%d velocity=%.1f spaces=%u",
+            observed + 1, asyncStep.target + 1, iss_direction_name(asyncStep.direction),
+            iss_direction_name(asyncStep.postedDirection), directionFactor,
+            iss_natural_scrolling(), iss_direction_mode(), asyncStep.velocity,
+            asyncStep.snapshot.info.spaceCount);
+    if (!iss_post_dock_swipe_at(kCGSGesturePhaseBegan, asyncStep.postedDirection, asyncStep.velocity, &asyncStep.snapshot.location)) {
         async_clear_step(); async_finish(ISSSwitchResultPostFailed); return;
     }
     if (asyncRequest.source == ISSSwitchSourceTrackpad)
@@ -396,6 +411,8 @@ static uint64_t async_submit(bool relative, unsigned int value, ISSSwitchSource 
     request.statisticsGeneration = statisticsGeneration;
     request.waitDeadline = async_now() + kSpaceSwitchConfirmationTimeout;
     if (!async_snapshot(&request.snapshot)) {
+        iss_log("submit request=%llu source=%u rejected=no-space-snapshot",
+                (unsigned long long)id, (unsigned int)source);
         async_complete(request, ISSSwitchResultInvalidTarget); return id;
     }
     unsigned int base = request.snapshot.info.currentIndex;
@@ -406,6 +423,10 @@ static uint64_t async_submit(bool relative, unsigned int value, ISSSwitchSource 
     request.target = relative ? (value == ISSDirectionLeft ? base - 1 : base + 1) : value;
     if (request.target >= request.snapshot.info.spaceCount || (relative && value > ISSDirectionRight)
         || source > ISSSwitchSourceCmdTab) {
+        iss_log("submit request=%llu source=%u rejected=out-of-range current=%u target=%d spaces=%u",
+                (unsigned long long)id, (unsigned int)source,
+                request.snapshot.info.currentIndex + 1, (int)request.target + 1,
+                request.snapshot.info.spaceCount);
         if (source == ISSSwitchSourceTrackpad && relative && value <= ISSDirectionRight &&
             request.target >= request.snapshot.info.spaceCount)
             trackpad_note_boundary(id);

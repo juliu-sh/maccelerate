@@ -261,4 +261,31 @@ void iss_set_gesture_speed(double speed);
  */
 void iss_set_overlay_acceleration(bool enabled);
 
+/** macOS 27+: the Dock reads posted horizontal dock swipes through the natural
+ * scrolling preference (physical swipes are unaffected). 1 on, 0 off, -1 reads the system preference
+ * (default). The app pushes the current value when the preference changes. */
+void iss_set_natural_scrolling(int state);
+int iss_natural_scrolling(void);
+/** Diagnostics only: 0 automatic, 1 historical sign, 2 inverted sign. */
+void iss_set_direction_mode(int mode);
+int iss_direction_mode(void);
+/** -1 when posted horizontal signs flip on this system, else +1. */
+double iss_horizontal_direction_factor(void);
+bool iss_uses_modern_horizontal_switching(void);
+
+/** Diagnostic log lines (no keyboard input). Runs on the thread that produced
+ * the line, usually the main thread inside the event tap; must return quickly. */
+typedef void (*ISSLogCallback)(const char *line);
+void iss_set_log_callback(ISSLogCallback callback);
+
+/** Diagnostics: observes every physical horizontal or vertical dock swipe
+ * event (motion 1 horizontal, 2 vertical) before Maccelerate handles it. */
+typedef void (*ISSPhysicalSwipeObserver)(unsigned int motion, unsigned int phase,
+                                         double progress, double velocity);
+void iss_set_physical_swipe_observer(ISSPhysicalSwipeObserver observer);
+
+/** Diagnostics: writes the managed displays, their Spaces (id:type) and the
+ * current Space of each display. Display identifiers are shortened. */
+void iss_copy_spaces_description(char *buffer, size_t length);
+
 #endif /* _ISS_H */

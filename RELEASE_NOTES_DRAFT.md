@@ -1,20 +1,21 @@
-# Maccelerate 1.5.0, Free release, build 35
+# Maccelerate 1.6.0, Free release, build 36
 
-Maccelerate has a new, lighter design for its settings, its Space indicator
-and its menu bar, and a System speed that leaves switching to macOS.
+Maccelerate 1.6.0 fixes Space switching on macOS 27 with natural scrolling and
+makes Mission Control and App Exposé faster on macOS 27.
 
-## New
+## Fixed
 
-- **New settings design:** Light cards, clearer switches and one compact control for each choice. The settings window is narrower and keeps every option from before. Custom controls work with Full Keyboard Access and VoiceOver.
-- **System speed:** Next to Fast, Faster and Instant, System leaves Space switches, ⌘ Tab, trackpad swipes and macOS's shortcuts to macOS. Your previous speed is kept and returns when you choose it again. Your own additional shortcuts keep working; Space shortcuts move at Fast, as macOS has no animation of its own for them.
-- **Space indicator styles:** Choose Card, Number, Dots or Tiles, a shadow and its shape, and one of 15 places on the screen. Dots and Tiles grow with the number of Spaces. With Increase Contrast, the indicator gets a thin edge. Display durations are now 250, 500 and 750 ms; earlier choices move to the nearest one. New installations start with Dots; existing installations keep the Card.
-- **Menu bar panel:** The menu bar item opens a panel with your Spaces, the switching speed, Settings, Check for Updates, About and Quit. It does not bring Maccelerate to the front, so your windows and stages stay as they are. Switch Left/Right, Mission Control and App Exposé are no longer in the menu; their shortcuts stay.
+- **Space switching on macOS 27 with natural scrolling:** With natural scrolling on, which is the macOS default, a switch could show a black screen and bounce back instead of moving to the next Space. This affected shortcuts, trackpad swipes and the menu bar panel. Maccelerate now follows the natural scrolling setting, and a change to that setting takes effect right away.
+- **Mission Control and App Exposé on macOS 27:** macOS 27 draws these overviews in a different system process. Maccelerate recognizes them again, so pressing the shortcut again closes the overview.
+
+## Changed
+
+- **Faster Mission Control and App Exposé on macOS 27:** macOS 27 always animates these overviews itself, so they can no longer open instantly as on earlier versions. Maccelerate now uses the fastest way it found. The overview opens about a third faster than with macOS alone and settles without bouncing. Before, the shortcuts on macOS 27 were no faster than macOS. On macOS 26 and earlier nothing changes.
 
 ## Compatibility
 
-The new design, the System speed and the menu bar panel were tested on
-macOS 26.6 with Apple Silicon. Live coverage of Intel Macs, other macOS
-versions and display arrangements remains limited.
+Tested on macOS 27.2.1 and macOS 26 with Apple Silicon. Live coverage of
+Intel Macs, other macOS versions and display arrangements remains limited.
 
 ## Installation
 

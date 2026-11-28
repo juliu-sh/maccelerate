@@ -45,6 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
     guard stopDuplicateInstances() else { return }
+    guard resolveOfficialAppConflict() else { return }
+    DiagnosticLog.shared.start()
+    NaturalScrolling.refresh(reason: "launch")
+    NaturalScrolling.observe()
     // Before Sparkle or the speed below write a default: an empty domain marks a new installation.
     IndicatorSettings.migrate()
     updater.start()
@@ -94,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self?.reconcileInputConnection()
         // System Settings changes the shortcuts without notifying other apps.
         self?.applySystemShortcuts()
+        self?.pollNaturalScrolling()
       }
     }
     inputMonitor = timer
@@ -101,7 +106,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   }
 
+  private var naturalScrollingTicks = 0
+
+  /// Backup for a missed change notification; reading every 5 seconds is cheap.
+  private func pollNaturalScrolling() {
+    naturalScrollingTicks += 1
+    guard naturalScrollingTicks % 5 == 0 else { return }
+    NaturalScrolling.refresh(reason: "poll")
+  }
+
+  /// Test builds use their own bundle ID. Two event taps would both handle every
+  /// switch, so the official app has to quit while a test build runs.
+  private func resolveOfficialAppConflict() -> Bool {
+    let officialID = "com.interversehq.Maccelerate"
+    guard Bundle.main.bundleIdentifier != officialID else { return true }
+    let official = NSRunningApplication.runningApplications(withBundleIdentifier: officialID)
+    guard !official.isEmpty else { return true }
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = "Quit the official Maccelerate?"
+    alert.informativeText = "The official Maccelerate is running. Only one Maccelerate can handle Spaces at a time, so this test version quits it now. Open Maccelerate from Applications again after the test."
+    alert.addButton(withTitle: "Quit Official App and Continue")
+    alert.addButton(withTitle: "Quit Test Version")
+    guard alert.runModal() == .alertFirstButtonReturn else {
+      NSApp.terminate(nil)
+      return false
+    }
+    official.forEach { $0.terminate() }
+    let deadline = Date().addingTimeInterval(3)
+    while official.contains(where: { !$0.isTerminated }) && Date() < deadline {
+      RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard official.allSatisfy(\.isTerminated) else {
+      let failed = NSAlert()
+      failed.messageText = "The official Maccelerate did not quit."
+      failed.informativeText = "Quit it from its menu bar panel, then open this test version again."
+      failed.runModal()
+      NSApp.terminate(nil)
+      return false
+    }
+    return true
+  }
+
   func applicationWillTerminate(_ notification: Notification) {
+    DiagnosticLog.shared.log("app", "terminating")
     inputMonitor?.invalidate()
     inputMonitor = nil
     HotKeyManager.shared.unregisterAll()
@@ -130,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if !allowed && inputActive { iss_suspend_for_permission_change() }
     let active = allowed && !iss_input_requires_restart() && iss_init()
     guard active != inputActive else { return }
+    DiagnosticLog.shared.log("input", "connection \(active ? "active" : "inactive") accessibility=\(AXIsProcessTrusted()) post_events=\(CGPreflightPostEventAccess()) requires_restart=\(iss_input_requires_restart())")
     inputActive = active
     if active {
       reregisterAllHotkeys()
@@ -354,6 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func performSystemShortcut(_ shortcut: ISSSystemShortcut) {
+    DiagnosticLog.shared.log("request", "macOS shortcut \(shortcut.rawValue)")
     switch shortcut {
     case ISSSystemShortcutLeft:
       performSpaceSwitch(ISSDirectionLeft)
@@ -383,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     HotKeyManager.shared.register(identifier: identifier, combination: combination) { [weak self] in
       guard let self else { return }
+      DiagnosticLog.shared.log("request", "Maccelerate shortcut \(identifier.rawValue)")
       switch identifier {
       case .left:
         self.performSpaceSwitch(ISSDirectionLeft)
@@ -424,8 +475,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  private static let switchCompletion: ISSSwitchCompletion = { _, result in
+  private static let switchCompletion: ISSSwitchCompletion = { requestID, result in
     DispatchQueue.main.async {
+      DiagnosticLog.shared.log("request", "completed request=\(requestID) result=\(result.diagnosticName)")
       guard let delegate = NSApp.delegate as? AppDelegate else { return }
       switch result {
       case ISSSwitchResultInvalidTarget, ISSSwitchResultPostFailed, ISSSwitchResultTimedOut:
@@ -440,7 +492,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func performSpaceSwitch(_ direction: ISSDirection) {
     if iss_uses_async_switching() {
-      if iss_request_switch(direction, ISSSwitchSourceExplicit, Self.switchCompletion) == 0 {
+      let requestID = iss_request_switch(direction, ISSSwitchSourceExplicit, Self.switchCompletion)
+      DiagnosticLog.shared.log("request", "switch \(direction == ISSDirectionLeft ? "left" : "right") request=\(requestID)")
+      if requestID == 0 {
         NSSound.beep()
       }
       return
@@ -454,7 +508,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func performSpaceSwitchToIndex(_ index: UInt32) {
     if iss_uses_async_switching() {
-      if iss_request_switch_to_index(index, ISSSwitchSourceExplicit, Self.switchCompletion) == 0 {
+      let requestID = iss_request_switch_to_index(index, ISSSwitchSourceExplicit, Self.switchCompletion)
+      DiagnosticLog.shared.log("request", "switch to Space \(index + 1) request=\(requestID)")
+      if requestID == 0 {
         NSSound.beep()
       }
       return
@@ -499,6 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.refreshSpaceInfo()
+        DiagnosticLog.shared.log("space", "macOS reports Space change: now \(self.currentSpaceIndex.map { String($0 + 1) } ?? "?")")
         iss_reset_predictions()
         self.menuBarController.scheduleRefresh(after: 0.2)
         // Maccelerate's own switches report themselves; under System, macOS switches.
@@ -532,7 +589,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pid = application.processIdentifier
         let follow: @Sendable () -> Void = {
           if iss_uses_async_switching() {
-            _ = iss_request_follow_cmd_tab_application(pid, nil)
+            let requestID = iss_request_follow_cmd_tab_application(pid, nil)
+            if requestID != 0 {
+              DiagnosticLog.shared.log("request", "Cmd-Tab follow request=\(requestID)")
+            }
           } else {
             _ = iss_follow_cmd_tab_application(pid)
           }
@@ -590,6 +650,7 @@ extension AppDelegate: MenuBarControllerDelegate {
   func menuBarController(
     _ controller: MenuBarController, didRequestSwitchToSpaceAtIndex index: UInt32
   ) {
+    DiagnosticLog.shared.log("request", "menu bar panel: Space \(index + 1)")
     if iss_uses_async_switching() {
       performSpaceSwitchToIndex(index)
       return

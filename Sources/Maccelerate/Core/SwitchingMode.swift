@@ -63,8 +63,11 @@ enum SwitchingMode: Equatable {
   /// Pushes the stored mode and the swipe switch into the event tap.
   static func apply() {
     let mode = current()
+    let swipeOverride = mode.accelerates && UserDefaults.standard.bool(forKey: "swipeOverride")
     iss_set_gesture_speed(mode.velocity)
-    iss_set_swipe_override(mode.accelerates && UserDefaults.standard.bool(forKey: "swipeOverride"))
+    iss_set_swipe_override(swipeOverride)
     iss_set_overlay_acceleration(mode.accelerates)
+    DiagnosticLog.shared.log(
+      "settings", "mode=\(titles[mode.segment]) velocity=\(mode.velocity) trackpad_override=\(swipeOverride)")
   }
 }

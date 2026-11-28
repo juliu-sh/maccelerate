@@ -56,6 +56,26 @@ bool iss_product_version_requires_event_augmentation(const char *version);
  */
 bool iss_uses_modern_horizontal_switching(void);
 
+/** macOS 27 and later: the Dock reads posted horizontal dock swipes through
+ * the natural scrolling preference (com.apple.swipescrolldirection, on by
+ * default). Maccelerate's historical macOS 27 sign (right = positive) matches
+ * natural scrolling off. Physical swipes keep one sign either way (positive
+ * progress = right, measured on 27.2.1) and are never flipped. Returns -1 when
+ * the posted sign must flip, else +1; always +1 before macOS 27.
+ *
+ * Natural scrolling: 1 on, 0 off, -1 reads the system preference (default).
+ * For tests, ISS_NATURAL_SCROLLING=0/1 replaces the system preference.
+ * Direction mode (diagnostics): 0 automatic, 1 historical sign, 2 inverted. */
+void iss_set_natural_scrolling(int state);
+int iss_natural_scrolling(void);
+void iss_set_direction_mode(int mode);
+int iss_direction_mode(void);
+double iss_horizontal_direction_factor(void);
+
+/** Diagnostics: a one-line description of a dock-swipe event's public fields
+ * and its field-4205 payload (if any). Never includes keyboard input. */
+void iss_describe_dock_event(CGEventRef event, char *buffer, size_t length);
+
 /** Translate a requested horizontal velocity to the current OS's range.
  * macOS 13–26 is unchanged. On macOS 27 and later the three preset velocities
  * become 1000, 4000, and 9999, independently of the minor or patch version.
