@@ -10,6 +10,7 @@
 #include <mach/mach_time.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -88,6 +89,11 @@ static bool interruptedHorizontalSwipe = false;
 static bool horizontalCompanionEnded = false;
 static bool horizontalCompanionTail = false;
 static bool verticalGestureAccelerated = false;
+
+// macOS 27 needs every posted DockControl event paired with a companion gesture
+// event. Both re-enter this tap with sourcePid == 0, so count them out instead
+// of treating them as physical input.
+static unsigned syntheticGestureEventsToPassThrough = 0;
 
 typedef struct {
     bool enabled;
@@ -671,6 +677,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         swipeTracking = false;
         swipeFired = false;
         verticalGestureAccelerated = false;
+        syntheticGestureEventsToPassThrough = 0;
         cmdTabPending = false;
         lastCmdTabKeyDown = 0;
         lastCmdTabRelease = 0;
@@ -721,6 +728,16 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         return translate_physical_overlay_hotkey(proxy, type, event);
     }
 
+    CGSEventType eventType =
+        (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
+    // Our own macOS 27 DockControl/companion pair re-enters this tap. Pass both
+    // through without treating them as physical input.
+    if (syntheticGestureEventsToPassThrough > 0 &&
+        (eventType == kCGSEventDockControl || eventType == kCGSEventGesture)) {
+        syntheticGestureEventsToPassThrough--;
+        return event;
+    }
+
     if (!swipeOverrideEnabled) return event;
     if (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp || type == kCGEventOtherMouseDragged) {
         if (!vertical_click_should_suppress(type, event)) return event;
@@ -730,9 +747,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type,
         }
         return NULL;
     }
-
-    CGSEventType eventType =
-        (CGSEventType)CGEventGetIntegerValueField(event, kCGSEventTypeField);
 
     const bool recoverPhysicalGesture = iss_uses_modern_horizontal_switching();
     if (recoverPhysicalGesture &&
@@ -1153,31 +1167,69 @@ bool iss_can_move(ISSSpaceInfo info, ISSDirection direction) {
     return !iss_should_block_switch(&info, direction);
 }
 
+// macOS 27 and later interpret a posted swipe through the natural scrolling
+// preference: a right request is negative while natural scrolling is on, and
+// positive when it is off. Reading the live preference keeps the posted sign
+// correct without requiring a relaunch.
+static double modern_swipe_sign(ISSDirection direction) {
+    const char *forced = getenv("ISS_FORCE_NATURAL_SCROLLING");
+    Boolean valid = false;
+    Boolean natural = false;
+    if (forced) {
+        natural = strcmp(forced, "0") != 0;
+    } else {
+        natural = CFPreferencesGetAppBooleanValue(
+            CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication,
+            &valid);
+        if (!valid) natural = true;
+    }
+    const double sign = direction == ISSDirectionRight ? -1.0 : 1.0;
+    return natural ? sign : -sign;
+}
+
+// The Dock drops a macOS 27 DockControl event that does not arrive paired with
+// a companion gesture event, as a physical trackpad swipe does. Consumes the
+// retained event and posts the pair.
+static bool iss_post_dock_control_with_companion(CGEventRef event) {
+    CGEventRef companion = CGEventCreate(NULL);
+    if (!companion) {
+        CFRelease(event);
+        return false;
+    }
+    CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
+    if (globalTap) syntheticGestureEventsToPassThrough += 2;
+    CGEventPost(kCGSessionEventTap, event);
+    CGEventPost(kCGSessionEventTap, companion);
+    CFRelease(event);
+    CFRelease(companion);
+    return true;
+}
+
 static bool iss_post_dock_swipe_at(CGSGesturePhase phase, ISSDirection direction, double velocity,
                                     const CGPoint *location) {
     if (!iss_has_event_access() || inputRequiresRestart) {
         iss_suspend_for_permission_change();
         return false;
     }
-    const bool isRight = (direction == ISSDirectionRight);
+    // Older systems keep their original sign. macOS 27 reads the posted sign
+    // through the natural scrolling preference.
+    const bool modern = iss_uses_modern_horizontal_switching();
+    const double sign = modern ? modern_swipe_sign(direction)
+                               : (direction == ISSDirectionRight ? 1.0 : -1.0);
 
-    // Preserve the library's direction sign in the serialized macOS 27 path.
-    // The original prototype inverted it, so a right request hit the left
-    // boundary on build 26A5388g.
-    double progress = iss_requires_event_augmentation()
-                                ? (isRight ? 0.000016 : -0.000016)
-                                : (isRight ? (double)FLT_TRUE_MIN : -(double)FLT_TRUE_MIN);
+    const double epsilon =
+        iss_requires_event_augmentation() ? 0.000016 : (double)FLT_TRUE_MIN;
+    double progress = sign * epsilon;
     // On macOS 27 and later, near-zero progress skips the slide even at Fast/Faster speeds.
     // Commit visible progress for those presets; reserve the zero-distance
     // fling for Instant. Velocity is the request snapshot, so a preference
     // change cannot mix two progress modes within an in-flight gesture.
-    if (iss_uses_modern_horizontal_switching() && velocity < 9999.0) {
-        progress = isRight ? 1.0 : -1.0;
+    if (modern && velocity < 9999.0) {
+        progress = sign;
     }
 
     // Velocity of gesture based on speed setting
-    const double vel = isRight ? velocity : -velocity;
-    const double modernVel = isRight ? velocity : -velocity;
+    const double vel = sign * velocity;
 
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) {
@@ -1199,7 +1251,7 @@ static bool iss_post_dock_swipe_at(CGSGesturePhase phase, ISSDirection direction
 
         // Match FasterSwiper: only the Ended event carries velocity.
         if (phase == kCGSGesturePhaseEnded) {
-            CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, modernVel);
+            CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, vel);
         }
 
         CGEventRef augmented = iss_augment_dock_swipe_event(ev);
@@ -1207,9 +1259,7 @@ static bool iss_post_dock_swipe_at(CGSGesturePhase phase, ISSDirection direction
         if (!augmented) {
             return false;
         }
-        CGEventPost(kCGSessionEventTap, augmented);
-        CFRelease(augmented);
-        return true;
+        return iss_post_dock_control_with_companion(augmented);
     }
 
     CGEventSetDoubleValueField(ev, kCGEventGestureSwipeVelocityX, vel);
@@ -1404,6 +1454,7 @@ void iss_destroy(void) {
     interruptedHorizontalSwipe = false;
     horizontalCompanionEnded = false;
     horizontalCompanionTail = false;
+    syntheticGestureEventsToPassThrough = 0;
     cmdTabPending = false;
     lastCmdTabKeyDown = 0;
     lastCmdTabRelease = 0;

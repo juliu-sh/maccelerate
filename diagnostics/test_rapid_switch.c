@@ -21,7 +21,7 @@ static void simulated_dock(CGEventRef event) {
     observe_dock();
     if (drop_next) { drop_next--; ignored++; return; }
     if (clock_now < dock_busy_until) { ignored++; return; }
-    int next = actual[0] + (CGEventGetDoubleValueField(event, (CGEventField)124) > 0 ? 1 : -1);
+    int next = actual[0] + (CGEventGetDoubleValueField(event, (CGEventField)124) * fixture_right_sign > 0 ? 1 : -1);
     if (next < 0 || next >= count) return;
     pending_index = next;
     pending_at = clock_now + index_delay;
