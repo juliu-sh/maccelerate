@@ -10,6 +10,8 @@ clang -std=c11 -Wall -Wextra -Werror -I Sources/ISS -Wno-pointer-bool-conversion
   -framework ApplicationServices -framework CoreFoundation -framework IOKit \
   -o "$test_dir/release-horizontal"
 "$test_dir/release-horizontal" 27.0 26A428 modern
+"$test_dir/release-horizontal" 27.0 26A428 modern nonnatural
+"$test_dir/release-horizontal" 27.1 26C1 modern nonnatural
 "$test_dir/release-horizontal" 27.0.0 26A428 modern
 "$test_dir/release-horizontal" 27.0.1 26B1 modern
 "$test_dir/release-horizontal" 27.1 26C1 modern

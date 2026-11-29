@@ -21,6 +21,10 @@ static bool cmdtab_ambiguous;
 static CGPoint locations[256];
 static unsigned phases[256];
 static double times[256], velocities[256], progress_values[256];
+static unsigned companion_posts;
+// Sign used for a "right" request on the tested OS path. macOS 27 reads the
+// posted sign through the natural scrolling preference, so never assume it.
+static double fixture_right_sign = 1.0;
 static void (*inspect_posted_event)(CGEventRef event);
 static void (*before_snapshot)(void);
 static bool fixture_animating, animation_symbol_available = true;
@@ -75,6 +79,11 @@ static CGEventRef fixture_create(CGEventSourceRef source) {
     return event;
 }
 static void capture_post(CGEventTapLocation location, CGEventRef event) {
+    if (CGEventGetIntegerValueField(event, (CGEventField)55) == 29) {
+        // Companion gesture event posted with every macOS 27 DockControl event.
+        companion_posts++;
+        return;
+    }
     if (iss_is_neutral_gesture_terminal(event)) {
         assert(CGEventGetDoubleValueField(event, (CGEventField)124) == 0);
         assert(CGEventGetDoubleValueField(event, (CGEventField)129) == 0);
@@ -89,7 +98,7 @@ static void capture_post(CGEventTapLocation location, CGEventRef event) {
     velocities[post_count] = CGEventGetDoubleValueField(event, (CGEventField)129);
     progress_values[post_count] = CGEventGetDoubleValueField(event, (CGEventField)124);
     locations[post_count] = CGEventGetLocation(event);
-    if (auto_confirm && phases[post_count] == 4) actual[locations[post_count].x >= 1000 ? 1 : 0] += progress_values[post_count] > 0 ? 1 : -1;
+    if (auto_confirm && phases[post_count] == 4) actual[locations[post_count].x >= 1000 ? 1 : 0] += progress_values[post_count] * fixture_right_sign > 0 ? 1 : -1;
     post_count++;
 }
 static void capture_tap(CGEventTapProxy proxy, CGEventRef event) { (void)proxy; capture_post(kCGSessionEventTap, event); }
@@ -287,6 +296,7 @@ static void reset(void) {
     iss_destroy();
     assert(!asyncTimer && !async_busy());
     post_count = sleeps = nested_runs = switch_count = completion_count = 0;
+    companion_posts = 0;
     cleanup_posts = 0;
     actual[0] = 1; actual[1] = 0; cursor_display = 0; count = 5;
     missing = reordered = overview = auto_confirm = duplicate_space = false;
@@ -299,6 +309,8 @@ static void reset(void) {
     iss_statistics_set_reduce_motion(false);
     iss_set_gesture_speed(1000);
     iss_set_switch_callback(switched);
+    fixture_right_sign =
+        iss_uses_modern_horizontal_switching() ? modern_swipe_sign(ISSDirectionRight) : 1.0;
     clock_now = 100;
     scenarios++;
 }
@@ -315,11 +327,12 @@ int main(void) {
     assert(sleeps == 0 && nested_runs == 0 && post_count == 0);
     auto_confirm = true;
     drain();
-    assert(actual[0] == 2 && post_count == 3 && switch_count == 1);
+    assert(actual[0] == 2 && post_count == 3 && companion_posts == 3 && switch_count == 1);
     assert(phases[0] == 1 && phases[1] == 2 && phases[2] == 4);
     assert(times[1] - times[0] > .0099 && times[2] - times[1] > .0099);
     assert(velocities[0] == 0 && velocities[1] == 0);
-    assert(velocities[2] == (iss_uses_modern_horizontal_switching() ? 9999 : 100));
+    assert(velocities[2] ==
+           fixture_right_sign * (iss_uses_modern_horizontal_switching() ? 9999 : 100));
 
     reset();
     uint64_t id = relative(ISSDirectionRight);
@@ -353,7 +366,8 @@ int main(void) {
     newer = relative(ISSDirectionLeft);
     drain(); expect(id, ISSSwitchResultSuperseded); expect(newer, ISSSwitchResultSuccess);
     assert(actual[0] == 1 && post_count == 6);
-    assert(progress_values[2] > 0 && progress_values[5] < 0);
+    assert(progress_values[2] * fixture_right_sign > 0
+           && progress_values[5] * fixture_right_sign < 0);
 
     reset(); auto_confirm = true;
     id = absolute(4); fire();
@@ -504,7 +518,8 @@ int main(void) {
     iss_set_gesture_speed(25);
     id = absolute(3); drain(); expect(id, ISSSwitchResultSuccess);
     const double custom_velocity = iss_uses_modern_horizontal_switching() ? 500 : 50;
-    assert(velocities[2] == custom_velocity && velocities[5] == custom_velocity);
+    assert(velocities[2] == fixture_right_sign * custom_velocity
+           && velocities[5] == fixture_right_sign * custom_velocity);
 
     // Reset and pause/resume must not resurrect an earlier request's count.
     for (unsigned change = 0; change < 3; change++) {
