@@ -44,7 +44,7 @@ Own builds use the separate name `Maccelerate Source.app`, bundle ID `com.interv
 
 ## Official releases
 
-Official builds use Developer ID signing, notarization, GitHub Releases and an optional Homebrew tap. The app is free; no account, purchase, or license activation is required. Only official builds use the configured HTTPS update feed. See [RELEASING.md](RELEASING.md) for the release process. Download [Free 1.4.0](https://github.com/juliu-sh/maccelerate/releases/tag/v1.4.0), or install via `brew install --cask juliu-sh/tap/maccelerate`. If input processing stops after permission changes, check access, then quit and reopen Maccelerate.
+Official builds use Developer ID signing, notarization, GitHub Releases and an optional Homebrew tap. The app is free; no account, purchase, or license activation is required. Only official builds use the configured HTTPS update feed. See [RELEASING.md](RELEASING.md) for the release process. Download [Free 1.6.0](https://github.com/juliu-sh/maccelerate/releases/tag/v1.6.0), or install via `brew install --cask juliu-sh/tap/maccelerate`. If input processing stops after permission changes, check access, then quit and reopen Maccelerate.
 
 ## License and credits
 

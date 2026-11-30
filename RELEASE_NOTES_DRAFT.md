@@ -14,8 +14,9 @@ makes Mission Control and App Exposé faster on macOS 27.
 
 ## Compatibility
 
-Tested on macOS 27.2.1 and macOS 26 with Apple Silicon. Live coverage of
-Intel Macs, other macOS versions and display arrangements remains limited.
+Tested on macOS 27.2.1 with Apple Silicon. On macOS 26 and earlier, Space
+switching and the overviews work as in 1.5.0. Live coverage of Intel Macs,
+other macOS versions and display arrangements remains limited.
 
 ## Installation
 
